@@ -12,7 +12,7 @@ except ImportError:
     TkinterDnD = None
 from pathlib import Path
 
-VERSION = "20261128v9"
+VERSION = "20261128v12"
 APP_DIR = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
 CFG = APP_DIR / "chatplayer_gui.json"
 ZIP_URL = "https://github.com/ting1322/chat-player/releases/latest/download/chatplayer-windows-x86-64.zip"
@@ -128,9 +128,15 @@ def is_dir_mode():
     return bool(t) and Path(t).is_dir()
 
 
-def looks_like_id(s):
-    # 結尾比對時避免把一般英文標題（如 _live_stream）誤認成 ID：需含數字或小寫接大寫
-    return bool(re.search(r"\d", s) or re.search(r"[a-z][A-Z]", s))
+def looks_like_id(s, sep=""):
+    """結尾比對時避免把一般英文標題（如 _live_stream）誤認成 ID。
+    符合任一條件才視為 ID：
+    - 含數字，或有小寫緊接大寫（dQw4...）
+    - 前面以 - 分隔（yt-dlp 預設檔名「標題-ID」）且同時有大小寫字母
+      （例如 -UDJv_Qqohg、s_Fwa_POn_I：沒有數字、大小寫之間又隔著 _）"""
+    if re.search(r"\d", s) or re.search(r"[a-z][A-Z]", s):
+        return True
+    return sep == "-" and bool(re.search(r"[A-Z]", s)) and bool(re.search(r"[a-z]", s))
 
 
 def extract_id(stem):
@@ -138,8 +144,9 @@ def extract_id(stem):
     if br:
         return br[-1]
     tail = stem[-11:]
-    if len(stem) >= 11 and re.fullmatch(rf"[{ID_CH}]{{11}}", tail) and looks_like_id(tail):
-        if len(stem) == 11 or stem[-12] in "-_ .":
+    if len(stem) >= 11 and re.fullmatch(rf"[{ID_CH}]{{11}}", tail):
+        sep = stem[-12] if len(stem) > 11 else ""
+        if (sep == "" or sep in "-_ .") and looks_like_id(tail, sep):
             return tail
     return None
 
@@ -484,6 +491,12 @@ YT_TEMPLATE = r"""
 #cp-yt-msg button,#cp-yt-bar button{cursor:pointer}
 #cp-yt-bar{margin:4px 0;font-size:small;opacity:.85}
 #cp-yt-bar .cp-warn{color:#e8a33d;margin-left:.5em}
+/* chat-player 1.2.0 內建滿版（html.fullpage，聊天室寬度 --chat-width） */
+html.fullpage #cp-yt{position:fixed!important;top:0!important;left:0!important;width:calc(100vw - var(--chat-width,0px))!important;
+  height:100vh!important;max-width:none!important;max-height:none!important;margin:0!important;aspect-ratio:auto!important;z-index:10}
+html.fullpage #cp-yt-bar{position:fixed;top:6px;left:6px;z-index:11;max-width:calc(100vw - var(--chat-width,0px) - 24px);
+  margin:0;padding:3px 8px;border-radius:4px;background:rgba(0,0,0,.6);color:#eee;opacity:.6}
+html.fullpage #cp-yt-bar:hover{opacity:1}
 </style>
 <script>
 (function () {
@@ -661,7 +674,7 @@ FIX_END = "<!--cpgui-fix:end-->"
 FIX_RE = re.compile(re.escape(FIX_BEGIN) + r".*?" + re.escape(FIX_END), re.S)
 FIX_BLOCK = FIX_BEGIN + r"""
 <style>
-#video1.cp-vertical{width:auto!important;height:calc(100vh - 24px)!important;max-width:70%;padding:0 2em!important}
+#video1.cp-vertical{width:auto!important;height:calc(100vh - 24px)!important;max-width:70%;padding:0 2em!important;box-sizing:border-box}
 .c_badges img{width:1rem;height:auto;vertical-align:middle}
 img.emoji{height:auto}
 /* 一般顯示：影片與聊天室整組置中 */
@@ -810,7 +823,15 @@ html.cp-fp.cp-nochat #cp-showchat{display:block}
 """ + FIX_END
 
 
+def has_native_display(html):
+    """chat-player 1.2.0 起已內建滿版、置中、會員徽章大小、直式影片大小（選項區有滿版按鈕）"""
+    return 'id="option-fullpage"' in html
+
+
 def inject_fix(html):
+    if has_native_display(html):
+        # 已內建：不加，並移除先前加過的顯示修正（兩套滿版同時運作會衝突，F2 後聊天室會消失）
+        return FIX_RE.sub("", html)
     return put_block(html, FIX_RE, FIX_BLOCK)
 
 
@@ -1903,7 +1924,9 @@ def run_fix():
                         notes.append(f"時間偏移 {fix_off:+d} 秒（累計 {offset_total(new):+d}）")
                     except ValueError as e:
                         notes.append(f"時間偏移略過：{e}")
-                if s["disp_fix"]:
+                if has_native_display(new) and FIX_RE.search(new):
+                    new = inject_fix(new); notes.append("已內建顯示修正（chat-player 1.2.0+），移除舊的顯示修正")
+                elif s["disp_fix"] and not has_native_display(new):
                     fixed = inject_fix(new)
                     if fixed != new:
                         new = fixed; notes.append("顯示修正")
@@ -2153,7 +2176,7 @@ add_checks(tab_conv, [("強制深色 -force-dark", "dark"), ("不下載貼圖 -n
                       ("分離 js/css -split-res", "split"), ("完成後開啟輸出資料夾", "open_after"),
                       ("影片與聊天室也用 11 碼 ID 比對", "id_match"),
                       ("加入 YouTube 備援（播放時找不到影片就改用 YouTube 嵌入）", "yt_fallback"),
-                      ("套用顯示修正（滿版顯示、直式影片、會員徽章大小）", "disp_fix")])
+                      ("套用顯示修正（滿版、直式影片、徽章大小；chat-player 1.2.0 起已內建，會自動略過）", "disp_fix")])
 
 r = nxt(tab_conv)
 ttk.Label(tab_conv, text="指令預覽").grid(row=r, column=0, sticky="nw", padx=6)
@@ -2199,7 +2222,7 @@ ttk.Label(tab_fix, text="升級後配色").grid(row=r, column=0, sticky="w", pad
 ttk.Combobox(tab_fix, textvariable=V["fix_theme"], values=list(THEMES), state="readonly",
              width=10).grid(row=r, column=1, sticky="w", pady=(4, 0))
 add_checks(tab_fix, [("升級播放器到目前 chatplayer.exe 的版本（套用 v1.0.3～v1.1.1 的修正，保留影片、聊天室與時間軸）", "fix_upgrade"),
-                     ("套用顯示修正（滿版顯示、直式影片、會員徽章大小）", "disp_fix"),
+                     ("套用顯示修正（滿版、直式影片、徽章大小；chat-player 1.2.0 起已內建，會自動略過）", "disp_fix"),
                      ("加入 / 更新 YouTube 備援", "fix_yt"),
                      ("修復缺失圖片（自動重抓）", "fix_img"),
                      (f"修改前備份原 htm（存到 htm 旁的「{BACKUP_DIR}」資料夾，已有備份不覆蓋）", "fix_backup")])
