@@ -50,6 +50,8 @@ chat-player 只能播放 `mp4` / `webm`，`mkv` 無法在瀏覽器播放。
 
 ### 抓聊天室
 
+<img src="docs/screenshots/fetch-chat.png" width="600" alt="抓聊天室分頁">
+
 替已經下載好的影片補下載聊天室紀錄（呼叫 yt-dlp）。
 
 - 選單一影片或整個資料夾（可含子資料夾），支援 mp4 / mkv / ts / webm / m4v / mov / flv / avi
