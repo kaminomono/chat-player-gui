@@ -1,4 +1,4 @@
-import json, os, sys, re, ssl, time, ctypes, subprocess, threading, queue, zipfile, io
+import json, signal, os, sys, re, ssl, time, ctypes, subprocess, threading, queue, zipfile, io
 import hashlib, shutil, tempfile, secrets, mimetypes, webbrowser
 import urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -12,7 +12,7 @@ except ImportError:
     TkinterDnD = None
 from pathlib import Path
 
-VERSION = "20261128v12"
+VERSION = "20261129"
 APP_DIR = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
 CFG = APP_DIR / "chatplayer_gui.json"
 ZIP_URL = "https://github.com/ting1322/chat-player/releases/latest/download/chatplayer-windows-x86-64.zip"
@@ -28,7 +28,10 @@ DEFAULTS = dict(exe="", target="", chat_json="", set_list="", out_dir="",
                 chat_target="", chat_vid="",
                 fix_target="", fix_json="", fix_vid="", fix_yt=True, fix_img=True,
                 fix_backup=True, fix_upgrade=True, fix_offset="0", fix_theme="沿用原檔",
-                fix_alt_dir="", disp_fix=True, play_target="", srv_port="18765")
+                fix_alt_dir="", disp_fix=True, play_target="", srv_port="18765",
+                ytdlp="", deno="", fetch_target="", fetch_vid="", fetch_recursive=False,
+                fetch_dry=False, fetch_convert=False, cookie_source="none", cookie_browser="firefox",
+                cookie_file="", cookie_auto=True)
 
 cfg_err = None
 try:
@@ -44,6 +47,21 @@ except Exception as e:
         pass
 cfg = DEFAULTS | {k: v for k, v in loaded.items()
                   if k in DEFAULTS and type(v) is type(DEFAULTS[k])}
+
+# 第一次使用「抓聊天室」時，匯入舊版「聊天室補下載工具」(fetch_live_chat_gui) 的設定
+OLD_FETCH_CFG = APP_DIR / "live_chat_gui_config.json"
+fetch_migrated = False
+if "cookie_source" not in loaded and OLD_FETCH_CFG.is_file():
+    try:
+        old = json.loads(OLD_FETCH_CFG.read_text("utf-8"))
+        for ok_, nk in (("folder", "fetch_target"), ("recursive", "fetch_recursive"), ("yt_dlp", "ytdlp"),
+                        ("cookie_source", "cookie_source"), ("browser", "cookie_browser"),
+                        ("auto_only", "cookie_auto"), ("cookies_file", "cookie_file")):
+            if ok_ in old and type(old[ok_]) is type(DEFAULTS[nk]) and old[ok_] != "yt-dlp":
+                cfg[nk] = old[ok_]
+        fetch_migrated = True
+    except (OSError, ValueError):
+        pass
 
 try:
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("neko.chatplayer.gui")
@@ -162,23 +180,63 @@ def parse_vid(text):
     return m.group(1) if m else ""
 
 
+def safe_is_file(p):
+    """檔名過長時連檢查存在都會出錯（Linux/NAS 的 ENAMETOOLONG、Windows 的無效檔名），視為不存在"""
+    try:
+        return Path(p).is_file()
+    except OSError:
+        return False
+
+
+def is_live_chat_json(p):
+    """檔案開頭是否為 yt-dlp 的聊天室紀錄（用來辨識檔名太長時改存的「影片檔名.json」）"""
+    try:
+        with open(p, "rb") as f:
+            head = f.read(4096)
+        return b'"replayChatItemAction"' in head or b'"addChatItemAction"' in head
+    except OSError:
+        return False
+
+
+def chat_stem(name):
+    """聊天室 json 去掉副檔名的部分：xxx.live_chat.json -> xxx；xxx.json -> xxx"""
+    if name.endswith(LC):
+        return name[:-len(LC)]
+    return name[:-5] if name.lower().endswith(".json") else None
+
+
+def is_chat_file(p):
+    """.live_chat.json，或內容是聊天室的 .json（排除 yt-dlp 的 .info.json）"""
+    n = Path(p).name
+    if n.endswith(LC):
+        return True
+    return n.lower().endswith(".json") and not n.lower().endswith(".info.json") and is_live_chat_json(p)
+
+
 def index_json(folder):
     """掃一次資料夾，建立 影片ID -> [json...]（新到舊）對照表"""
     idx = {}
     with os.scandir(folder) as it:
         for e in it:
-            if e.name.endswith(LC) and e.is_file():
-                vid = extract_id(e.name[:-len(LC)])
-                if vid:
-                    idx.setdefault(vid, []).append((e.stat().st_mtime, Path(e.path)))
+            n = e.name
+            if not (n.endswith(LC) or (n.lower().endswith(".json") and not n.lower().endswith(".info.json"))):
+                continue
+            if not e.is_file():
+                continue
+            vid = extract_id(chat_stem(n))
+            if vid and (n.endswith(LC) or is_live_chat_json(e.path)):
+                idx.setdefault(vid, []).append((e.stat().st_mtime, Path(e.path)))
     return {k: [p for _, p in sorted(v, reverse=True)] for k, v in idx.items()}
 
 
 def find_json(video, id_match, idx=None):
     video = Path(video)
     exact = video.with_suffix(LC)
-    if exact.is_file():
+    if safe_is_file(exact):
         return exact, "檔名相同"
+    short = video.with_suffix(".json")  # 檔名太長時「抓聊天室」改存的名稱
+    if safe_is_file(short) and is_live_chat_json(short):
+        return short, "檔名相同（.json）"
     if not id_match:
         return None, ""
     vid = extract_id(video.stem)
@@ -223,7 +281,7 @@ def refresh(*_):
 
 def refresh_tabs(*_):
     # 資料夾模式時，只對單一檔案有意義的欄位停用
-    for key, ws in (("chat_target", chat_single_ws), ("fix_target", fix_single_ws)):
+    for key, ws in (("chat_target", chat_single_ws), ("fix_target", fix_single_ws), ("fetch_target", fetch_single_ws)):
         t = V[key].get()
         st = "disabled" if t and Path(t).is_dir() else "normal"
         for w in ws:
@@ -1638,11 +1696,520 @@ def update_srv_status():
 
 
 # ====================================================================
+# yt-dlp / deno
+# 新版 yt-dlp 抓 YouTube 需要 JS 執行環境（建議 deno）；yt-dlp 會自動找 PATH 與 yt-dlp 同資料夾，
+# 放在其他位置時以 --js-runtimes deno:路徑 指定。
+# ====================================================================
+YTDLP_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
+DENO_URL = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip"
+
+
+def detect_tool(name, extra_dirs=()):
+    """依序找：本程式資料夾、額外資料夾（例如 yt-dlp 所在資料夾）、系統 PATH"""
+    for d in (APP_DIR,) + tuple(extra_dirs):
+        for n in (name + ".exe", name):
+            p = Path(d) / n
+            if p.is_file():
+                return str(p)
+    return shutil.which(name) or ""
+
+
+def ytdlp_path():
+    p = V["ytdlp"].get().strip()
+    return p if p and (Path(p).is_file() or shutil.which(p)) else ""
+
+
+def deno_path():
+    p = V["deno"].get().strip()
+    return p if p and (Path(p).is_file() or shutil.which(p)) else ""
+
+
+def auto_detect_tools():
+    if not ytdlp_path():
+        found = detect_tool("yt-dlp")
+        if found:
+            V["ytdlp"].set(found)
+    if not deno_path():
+        yd = ytdlp_path()
+        found = detect_tool("deno", (Path(yd).parent,) if yd and Path(yd).is_file() else ())
+        if found:
+            V["deno"].set(found)
+
+
+def run_tool(args, label, done=None, timeout=300):
+    """背景執行工具並把輸出印到紀錄區"""
+    def work():
+        try:
+            r = subprocess.run(args, capture_output=True, timeout=timeout, creationflags=NOWIN)
+            out = (r.stdout + r.stderr).decode("utf-8", "replace").strip()
+            q.put(f"[{label}] " + (out or f"結束代碼 {r.returncode}"))
+        except Exception as e:
+            q.put(f"[{label}] 執行失敗: {e}")
+        finally:
+            if done:
+                ui(done)
+    threading.Thread(target=work, daemon=True).start()
+
+
+def ytdlp_version():
+    p = ytdlp_path()
+    if not p: return messagebox.showerror("錯誤", "找不到 yt-dlp，請先選擇或下載")
+    run_tool([p, "--version"], "yt-dlp 版本")
+
+
+def deno_version():
+    p = deno_path()
+    if not p: return messagebox.showerror("錯誤", "找不到 deno，請先選擇或下載")
+    run_tool([p, "--version"], "deno 版本")
+
+
+def ask_tool_dir(default):
+    d = filedialog.askdirectory(title="選擇存放資料夾", initialdir=str(default))
+    return Path(d) if d else None
+
+
+def download_file_to(url, dest, after=None, on_done=None):
+    """下載到暫存檔再取代，檔案使用中時提示"""
+    pq.put(("start", 0, "連線中…"))
+
+    def work():
+        try:
+            q.put("下載中: " + url)
+            data = fetch_bytes(url)
+            if after:
+                after(data)
+            else:
+                tmp = dest.with_name(dest.name + ".new")
+                tmp.write_bytes(data)
+                os.replace(tmp, dest)
+                q.put(f"完成: {dest}")
+                if on_done:
+                    ui(on_done)
+        except PermissionError:
+            q.put(f"無法寫入 {dest}，可能正在執行中，請關閉後再試")
+        except Exception as e:
+            q.put(f"下載失敗: {e}")
+        finally:
+            pq.put(("end",))
+    threading.Thread(target=work, daemon=True).start()
+
+
+def ytdlp_update():
+    p = ytdlp_path()
+    if p and Path(p).is_file():
+        # 官方 exe 可用 -U 自我更新；pip 安裝的會提示改用 pip
+        b_ytu.configure(state="disabled")
+        return run_tool([p, "-U"], "yt-dlp 更新", done=lambda: b_ytu.configure(state="normal"))
+    d = ask_tool_dir(APP_DIR)
+    if not d: return
+    dest = d / "yt-dlp.exe"
+    download_file_to(YTDLP_URL, dest, on_done=lambda: V["ytdlp"].set(str(dest)))
+
+
+def deno_update():
+    p = deno_path()
+    if p and Path(p).is_file():
+        b_dnu.configure(state="disabled")
+        return run_tool([p, "upgrade"], "deno 更新", done=lambda: b_dnu.configure(state="normal"), timeout=600)
+    yd = ytdlp_path()
+    d = ask_tool_dir(Path(yd).parent if yd and Path(yd).is_file() else APP_DIR)  # 建議放在 yt-dlp 旁邊
+    if not d: return
+
+    def extract(data):
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            safe_extract(z, d)
+        exe = d / "deno.exe"
+        ui(lambda: V["deno"].set(str(exe)))
+        q.put(f"完成: {exe}")
+    download_file_to(DENO_URL, d / "deno.exe", after=extract)
+
+
+def update_tool_status(*_):
+    y, d = ytdlp_path(), deno_path()
+    parts = ["yt-dlp：" + ("已找到" if y else "未找到（抓聊天室需要）"),
+             "deno：" + ("已找到" if d else "未找到（建議安裝，否則部分 YouTube 影片可能抓不到）")]
+    tool_lbl.configure(text="　".join(parts), foreground="#2a8a2a" if y and d else "#c07000")
+
+
+# ====================================================================
+# 抓聊天室（整合自 fetch_live_chat_gui）
+# 用影片檔名中的 11 碼 ID 呼叫 yt-dlp 下載聊天室，改名為「影片檔名.live_chat.json」。
+# 檔名太長時改存「影片檔名.json」，再不行才用「日期-影片ID.live_chat.json」；三種 GUI 都能自動配對。
+# cookies 檔案只交給 yt-dlp 暫時副本（yt-dlp 結束時會把 cookies 寫回檔案，可能讓原檔提早失效）。
+# ====================================================================
+FETCH_EXTS = {".mp4", ".mkv", ".ts", ".webm", ".m4v", ".mov", ".flv", ".avi"}
+TMP_PREFIX = "__ytdlp_chat_tmp_"
+COMPLETE_TMP_RE = re.compile(r"^" + re.escape(TMP_PREFIX) + r"(?P<id>[A-Za-z0-9_-]{11})\.live_chat\.json$")
+DATE_PREFIX_RE = re.compile(r"^(?P<date>\d{4}[-._]\d{2}[-._]\d{2})(?=-)")
+BROWSERS = ["firefox", "chrome", "edge", "brave", "opera", "vivaldi", "chromium", "whale", "safari"]
+COOKIE_SOURCES = {"none": "不使用", "file": "cookies 檔案", "browser": "瀏覽器"}
+AUTH_HINTS = ["join this channel", "members-only", "members only", "this video is available to this channel",
+              "sign in to confirm your age", "please sign in", "sign in to view this video",
+              "this is a private video", "video is private", "this video requires payment", "premieres in"]
+fetch_stop = threading.Event()
+
+
+def fetch_videos(folder, recursive):
+    if recursive:
+        for r, dns, fns in os.walk(folder):
+            dns[:] = [d for d in dns if d not in (BACKUP_DIR, "images")]
+            for f in fns:
+                if os.path.splitext(f)[1].lower() in FETCH_EXTS:
+                    yield Path(r) / f
+    else:
+        for e in os.scandir(folder):
+            if e.is_file() and os.path.splitext(e.name)[1].lower() in FETCH_EXTS:
+                yield Path(e.path)
+
+
+def chat_names(video, vid):
+    """依序嘗試的聊天室檔名：影片檔名.live_chat.json → 影片檔名.json → 日期-影片ID.live_chat.json"""
+    video = Path(video)
+    m = DATE_PREFIX_RE.match(video.stem)
+    last = (f"{m.group('date')}-{vid}" if m else vid) + LC
+    return [video.with_suffix(LC), video.with_suffix(".json"), video.with_name(last)]
+
+
+def existing_chat(video, vid):
+    for i, p in enumerate(chat_names(video, vid or "x" * 11)):
+        if safe_is_file(p) and (i == 0 or is_live_chat_json(p)):
+            return p
+    return None
+
+
+def is_name_error(e):
+    """檔名過長或含不支援字元（以作業系統回報為準，不自己猜字數）
+    WinError 206 路徑過長 / 123 語法錯誤 / 87 參數錯誤；errno 36 ENAMETOOLONG / 22 EINVAL"""
+    return getattr(e, "winerror", None) in (206, 123, 87) or getattr(e, "errno", None) in (36, 22)
+
+
+def finalize_chat(src, video, vid):
+    """暫存檔改成正式檔名；回傳 (最終路徑, 備註) 或 (None, 錯誤)"""
+    last = None
+    for i, dest in enumerate(chat_names(video, vid)):
+        try:
+            os.replace(src, dest)
+            return dest, ("" if i == 0 else "原檔名過長或含不支援字元，改存為較短的檔名")
+        except OSError as e:
+            if not is_name_error(e):
+                return None, f"重新命名失敗: {e}"
+            last = e
+    return None, f"所有檔名都無法使用: {last}"
+
+
+def valid_chat_tail(path):
+    """live_chat.json 每行一個 JSON；最後一行能解析才算完整（排除合併到一半的暫存檔）"""
+    try:
+        size = os.path.getsize(path)
+        if not size:
+            return False
+        with open(path, "rb") as f:
+            f.seek(max(0, size - 8192))
+            lines = [l for l in f.read().decode("utf-8", "ignore").strip().splitlines() if l.strip()]
+        if not lines:
+            return False
+        json.loads(lines[-1])
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def remove_retry(p, attempts=5):
+    for i in range(attempts):
+        try:
+            os.remove(p)
+            return True
+        except FileNotFoundError:
+            return True
+        except OSError:
+            time.sleep(0.3)
+    return False
+
+
+def cleanup_fetch_tmp(folder, recursive, id_map):
+    """清理 __ytdlp_chat_tmp_*：完整下載但未改名的先驗證再復原，其餘（未完成的分段檔等）刪除"""
+    recovered, removed = [], 0
+    dirs = ((r, fns) for r, _d, fns in os.walk(folder)) if recursive else [(folder, os.listdir(folder))]
+    for r, fns in dirs:
+        for f in fns:
+            if not f.startswith(TMP_PREFIX):
+                continue
+            full = os.path.join(r, f)
+            m = COMPLETE_TMP_RE.match(f)
+            video = id_map.get(m.group("id")) if m else None
+            if video and not existing_chat(video, m.group("id")) and valid_chat_tail(full):
+                dest, _ = finalize_chat(full, video, m.group("id"))
+                if dest:
+                    recovered.append(dest); continue
+            if remove_retry(full):
+                removed += 1
+    return recovered, removed
+
+
+def make_cookie_copy(src):
+    try:
+        fd, tmp = tempfile.mkstemp(prefix="ytdlp_cookies_", suffix=".txt")
+        os.close(fd)
+        shutil.copyfile(src, tmp)
+        return tmp
+    except OSError:
+        return None
+
+
+def popen_kwargs():
+    kw = {"creationflags": NOWIN | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+    if hasattr(subprocess, "STARTUPINFO"):
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 0  # SW_HIDE
+        kw["startupinfo"] = si
+    return kw
+
+
+def run_ytdlp(cmd):
+    """執行 yt-dlp；按「停止」時先送 CTRL_BREAK 讓 yt-dlp 清掉自己的分段暫存檔。回傳 (代碼, 輸出)"""
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"; env["PYTHONIOENCODING"] = "utf-8"
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, **popen_kwargs())
+    except FileNotFoundError:
+        return 1, f"ERROR: 找不到 yt-dlp：{cmd[0]}"
+    lines, lq = [], queue.Queue()
+
+    def reader():  # 另開執行緒讀輸出，按停止時不用等 yt-dlp 印下一行
+        for raw in p.stdout:
+            lq.put(raw.decode("utf-8", "replace"))
+        lq.put(None)
+    threading.Thread(target=reader, daemon=True).start()
+    while True:
+        try:
+            line = lq.get(timeout=0.2)
+        except queue.Empty:
+            if fetch_stop.is_set():
+                try:
+                    p.send_signal(signal.CTRL_BREAK_EVENT) if hasattr(signal, "CTRL_BREAK_EVENT") else p.terminate()
+                except (OSError, ValueError):
+                    p.terminate()
+                try:
+                    p.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                return 130, "".join(lines)
+            continue
+        if line is None:
+            break
+        lines.append(line)
+    return p.wait(), "".join(lines)
+
+
+def error_reason(out):
+    lines = [l.strip() for l in out.strip().splitlines() if l.strip()]
+    if not lines:
+        return "未知錯誤（yt-dlp 沒有輸出）"
+    return next((l for l in reversed(lines) if l.upper().startswith("ERROR")), lines[-1])
+
+
+def download_chat(s, vid, folder, cookie_args, dry):
+    """回傳 (狀態 ok/no_chat/error/stopped, 暫存檔, 輸出)"""
+    tmp_name = TMP_PREFIX + vid
+    cmd = [s["_ytdlp"], "--skip-download", "--write-subs", "--sub-langs", "live_chat",
+           "--encoding", "utf-8", "--no-warnings", "--no-progress",
+           "-o", os.path.join(folder, tmp_name + ".%(ext)s"), f"https://www.youtube.com/watch?v={vid}"]
+    if s["_deno"]:
+        cmd[1:1] = ["--js-runtimes", "deno:" + s["_deno"]]
+    cmd[1:1] = cookie_args
+    if dry:
+        shown = list(cmd)
+        q.put("DRY-RUN: " + subprocess.list2cmdline(shown))
+        return "ok", None, ""
+    copy = None
+    if "--cookies" in cmd:
+        i = cmd.index("--cookies")
+        copy = make_cookie_copy(cmd[i + 1])
+        if copy:
+            cmd[i + 1] = copy
+        else:
+            del cmd[i:i + 2]
+            q.put("[警告] 無法建立 cookies 暫時副本，這次不套用 cookies（避免改寫原檔）")
+    try:
+        rc, out = run_ytdlp(cmd)
+    finally:
+        if copy:
+            remove_retry(copy)
+    tmp_chat = os.path.join(folder, tmp_name + LC)
+    if os.path.exists(tmp_chat):
+        return "ok", tmp_chat, out
+    for f in os.listdir(folder):  # 清掉這次的分段檔
+        if f.startswith(tmp_name):
+            remove_retry(os.path.join(folder, f))
+    if rc == 130:
+        return "stopped", None, out
+    return ("no_chat" if rc == 0 else "error"), None, out
+
+
+def convert_after_fetch(s, video, chat):
+    """抓完聊天室後直接轉換成 htm（沿用「轉換」分頁的設定，htm 輸出在影片旁）"""
+    if Path(video).suffix.lower() not in VIDEO_EXT:
+        q.put(f"  略過轉換（chat-player 只支援 mp4 / webm）：{Path(video).name}")
+        return False
+    sl = Path(video).parent / "set-list.txt"
+    s2 = dict(s, target=str(video), chat_json=str(chat), output="", out_dir="",
+              set_list=str(sl) if sl.is_file() else "")
+    cmd = build(s2, target=video, chat_json=chat, batch=True)
+    p = subprocess.Popen(cmd, cwd=Path(video).parent, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, creationflags=NOWIN)
+    for line in p.stdout:
+        q.put("  " + line.decode("utf-8", "replace").rstrip())
+    if p.wait() != 0:
+        q.put("  轉換失敗"); return False
+    htm = htm_out_path(s2, video, Path(video).parent)
+    try:
+        fix_nopic_offset(htm, s2)
+        vid = extract_id(Path(video).stem) if s2["yt_fallback"] else None
+        post_process(htm, s2, vid, vertical=guess_vertical(Path(video).stem))
+    except Exception as e:
+        q.put(f"  加入顯示修正／YouTube 備援失敗: {e}")
+    q.put(f"  已轉換：{htm.name}")
+    return True
+
+
+def run_fetch():
+    s = snap()
+    t = Path(s["fetch_target"]) if s["fetch_target"] else None
+    if not t or not t.exists(): return messagebox.showerror("無法執行", "找不到影片檔或資料夾")
+    s["_ytdlp"], s["_deno"] = ytdlp_path(), deno_path()
+    if not s["_ytdlp"]: return messagebox.showerror("無法執行", "找不到 yt-dlp，請在上方選擇或下載")
+    if s["fetch_convert"] and not s["fetch_dry"] and not Path(s["exe"]).is_file():
+        return messagebox.showerror("無法執行", "勾選了自動轉換，但找不到 chatplayer.exe")
+    manual = None
+    if t.is_file():
+        if t.suffix.lower() not in FETCH_EXTS:
+            return messagebox.showerror("無法執行", "請選擇影片檔")
+        manual = parse_vid(s["fetch_vid"])
+        if manual == "":
+            return messagebox.showerror("無法執行", "影片網址或 ID 格式不正確")
+    cookie_file = s["cookie_file"].strip().strip('"') or str(APP_DIR / "cookies.txt")
+    src = s["cookie_source"]
+    if src == "file" and not Path(cookie_file).is_file():
+        if not messagebox.askyesno("找不到 cookies 檔案", f"找不到 {cookie_file}，要不使用 cookies 繼續嗎？"):
+            return
+        src = "none"
+    cookie_args = (["--cookies", cookie_file] if src == "file"
+                   else ["--cookies-from-browser", s["cookie_browser"]] if src == "browser" else [])
+    if not s["_deno"]:
+        q.put("[提醒] 找不到 deno，部分 YouTube 影片可能抓不到聊天室；可在上方按「下載／更新」安裝")
+    save()
+    fetch_stop.clear()
+    set_busy(True)
+    btn_fstop.configure(state="normal")
+
+    def work():
+        dry = s["fetch_dry"]
+        cnt = dict(ok=0, skip=0, no_chat=0, failed=0, noid=0, conv=0)
+        no_chat, failed, noid, renamed = [], [], [], []
+        try:
+            folder = t.parent if t.is_file() else t
+            recursive = s["fetch_recursive"] and t.is_dir()
+            videos = [t] if t.is_file() else sorted(fetch_videos(t, recursive))
+            id_map = {}
+            for v in videos:
+                vid = manual if (manual and v == t) else extract_id(v.stem)
+                if vid: id_map[vid] = v
+            if not dry:
+                rec, rm = cleanup_fetch_tmp(str(folder), recursive, id_map)
+                for r in rec: q.put(f"復原先前已下載但未改名的聊天室：{Path(r).name}")
+                if rm: q.put(f"清除 {rm} 個不完整的暫存檔")
+            q.put(f"共 {len(videos)} 部影片" + ("（Dry-run：只預覽指令，不下載）" if dry else ""))
+            for n, v in enumerate(videos, 1):
+                if fetch_stop.is_set():
+                    q.put("已停止"); break
+                vid = manual if (manual and v == t) else extract_id(v.stem)
+                have = existing_chat(v, vid)
+                if have:
+                    q.put(f"[{n}/{len(videos)}] 略過（已有聊天室 {have.name}）：{v.name}")
+                    cnt["skip"] += 1; continue
+                if not vid:
+                    q.put(f"[{n}/{len(videos)}] 略過（取不到影片 ID）：{v.name}")
+                    cnt["noid"] += 1; noid.append(v.name); continue
+                force = src != "none" and not s["cookie_auto"]
+                q.put(f"[{n}/{len(videos)}] 抓取中{'（套用 cookies）' if force else ''}：{v.name}  ID={vid}")
+                st, tmp, out = download_chat(s, vid, str(v.parent), cookie_args if force else [], dry)
+                if st in ("error", "no_chat") and cookie_args and not force and any(
+                        h in out.lower() for h in AUTH_HINTS):
+                    q.put("  偵測到需要登入／會員資格，改用 cookies 重試")
+                    st, tmp, out = download_chat(s, vid, str(v.parent), cookie_args, dry)
+                if st == "stopped":
+                    q.put("已停止"); break
+                if dry:
+                    continue
+                if st == "error":
+                    r = error_reason(out); q.put(f"  失敗：{r}")
+                    cnt["failed"] += 1; failed.append((v.name, r)); continue
+                if st == "no_chat":
+                    q.put("  沒有聊天室重播可下載（可能非直播、聊天室關閉或影片下架）")
+                    cnt["no_chat"] += 1; no_chat.append(v.name); continue
+                dest, note = finalize_chat(tmp, v, vid)
+                if not dest:
+                    q.put(f"  失敗：{note}"); cnt["failed"] += 1; failed.append((v.name, note)); continue
+                cnt["ok"] += 1
+                q.put(f"  完成：{dest.name}" + (f"（{note}）" if note else ""))
+                if note: renamed.append(dest.name)
+                if s["fetch_convert"] and convert_after_fetch(s, v, dest):
+                    cnt["conv"] += 1
+            if not dry:
+                rec, rm = cleanup_fetch_tmp(str(folder), recursive, id_map)
+                for r in rec: q.put(f"復原聊天室：{Path(r).name}")
+                if rm: q.put(f"清除 {rm} 個不完整的暫存檔")
+                q.put("—— 抓聊天室結果 ——")
+                q.put(f"成功 {cnt['ok']}" + (f"（已轉換 {cnt['conv']}）" if s["fetch_convert"] else "")
+                      + f"｜已有略過 {cnt['skip']}｜沒有聊天室 {cnt['no_chat']}｜取不到 ID {cnt['noid']}｜失敗 {cnt['failed']}")
+                for title, items in (("檔名太長、改存較短檔名", renamed), ("沒有聊天室重播（非失敗）", no_chat),
+                                     ("取不到影片 ID", noid)):
+                    if items:
+                        q.put(f"{title}（{len(items)}）：")
+                        for x in items: q.put("  " + x)
+                if failed:
+                    q.put(f"失敗（{len(failed)}）：")
+                    for name, r in failed: q.put(f"  {name}\n      原因：{r}")
+        except Exception as e:
+            q.put(f"抓聊天室失敗: {e}")
+        finally:
+            def done():
+                set_busy(False); btn_fstop.configure(state="disabled")
+            ui(done)
+    threading.Thread(target=work, daemon=True).start()
+
+
+def stop_fetch():
+    fetch_stop.set()
+    btn_fstop.configure(state="disabled")
+    log("停止中…（等待 yt-dlp 結束並清理暫存檔）")
+
+
+def update_cookie_ui(*_):
+    src = V["cookie_source"].get()
+    cb_browser.configure(state="readonly" if src == "browser" else "disabled")
+    for w in (e_cookie,) + tuple(b_cookie):
+        w.configure(state="normal" if src == "file" else "disabled")
+    chk_cookie_auto.configure(state="normal" if src != "none" else "disabled")
+    if src == "none":
+        msg = "不套用 cookies（會員限定影片會抓不到）"
+    else:
+        timing = "偵測到需要登入／會員限定時才套用" if V["cookie_auto"].get() else "每部影片都套用"
+        if src == "file":
+            f = V["cookie_file"].get().strip() or str(APP_DIR / "cookies.txt")
+            msg = (f"{'已找到' if Path(f).is_file() else '找不到'} {f}｜{timing}｜只交給 yt-dlp 暫時副本，不會改寫原檔")
+        else:
+            msg = f"{timing}｜讀取前建議先關閉該瀏覽器；Chrome／Edge 新版常讀不到，建議用 Firefox 或 cookies 檔案"
+    cookie_lbl.configure(text=msg)
+
+
+# ====================================================================
 # 共用：背景工作狀態
 # ====================================================================
 def set_busy(b):
     st = "disabled" if b else "normal"
-    for w in (btn_run, btn_chat, btn_fix, btn_apply):
+    for w in (btn_run, btn_chat, btn_fix, btn_apply, btn_fetch):
         w.configure(state=st)
 
 
@@ -1773,14 +2340,14 @@ def run_chat():
     except ValueError: return messagebox.showerror("無法執行", "offset 必須是整數（可為負數）")
     manual = None
     if t.is_file():
-        if not t.name.endswith(LC):
-            return messagebox.showerror("無法執行", f"請選擇 {LC} 檔")
+        if not is_chat_file(t):
+            return messagebox.showerror("無法執行", f"請選擇聊天室紀錄檔（{LC}，或檔名太長時改存的 .json）")
         manual = parse_vid(s["chat_vid"])
         if manual == "":
             return messagebox.showerror("無法執行", "影片網址或 ID 格式不正確")
         jobs = [t]
     else:
-        jobs = sorted(p for p in t.iterdir() if p.is_file() and p.name.endswith(LC))
+        jobs = sorted(p for p in t.iterdir() if p.is_file() and is_chat_file(p))
         if not jobs:
             return messagebox.showerror("無法執行", f"資料夾內找不到 {LC}")
     save()
@@ -1791,7 +2358,7 @@ def run_chat():
         no_id = []
         try:
             for j in jobs:
-                stem = j.name[:-len(LC)]
+                stem = chat_stem(j.name)
                 vid = manual or extract_id(stem)
                 if not vid:
                     no_id.append(j.name); continue
@@ -2139,6 +2706,14 @@ top.columnconfigure(1, weight=1)
 _, (_, b_dl, b_ver) = add_row(top, "主程式 chatplayer.exe", "exe",
         [("選擇", lambda: pick("exe", "file", [("exe", "*.exe"), ("All", "*.*")])),
          ("下載最新版", download_exe), ("版本", show_version)])
+_, (_, b_ytu, _) = add_row(top, "yt-dlp", "ytdlp",
+        [("選擇", lambda: pick("ytdlp", "file", [("exe", "*.exe"), ("All", "*.*")])),
+         ("下載／更新", ytdlp_update), ("版本", ytdlp_version)])
+_, (_, b_dnu, _) = add_row(top, "deno（JS 執行環境）", "deno",
+        [("選擇", lambda: pick("deno", "file", [("exe", "*.exe"), ("All", "*.*")])),
+         ("下載／更新", deno_update), ("版本", deno_version)])
+tool_lbl = tk.Label(top, fg="#777777", font=("", 8), anchor="w", justify="left")
+tool_lbl.grid(row=nxt(top), column=1, sticky="w")
 
 pb_frame = ttk.Frame(top)
 pb_frame.grid(row=nxt(top), column=1, sticky="ew", pady=(2, 0))
@@ -2150,10 +2725,44 @@ pb_lbl.grid(row=0, column=1, padx=(6, 0))
 pb_frame.grid_remove()
 
 nb = ttk.Notebook(root); nb.grid(row=1, column=0, sticky="ew", padx=6, pady=4)
-tab_conv, tab_chat, tab_fix, tab_play = (ttk.Frame(nb, padding=4) for _ in range(4))
+tab_fetch, tab_conv, tab_chat, tab_fix, tab_play = (ttk.Frame(nb, padding=4) for _ in range(5))
+nb.add(tab_fetch, text="抓聊天室")
 nb.add(tab_conv, text="轉換"); nb.add(tab_chat, text="純聊天室"); nb.add(tab_fix, text="修復"); nb.add(tab_play, text="播放")
-for f in (tab_conv, tab_chat, tab_fix, tab_play):
+for f in (tab_fetch, tab_conv, tab_chat, tab_fix, tab_play):
     f.columnconfigure(1, weight=1)
+
+# ---- 抓聊天室 ----
+add_row(tab_fetch, "影片檔 / 資料夾", "fetch_target",
+        [("檔案", lambda: pick("fetch_target", "file", [("影片", " ".join("*" + e for e in sorted(FETCH_EXTS))), ("All", "*.*")])),
+         ("資料夾", lambda: pick("fetch_target", "dir"))],
+        hint="依影片檔名中的 11 碼 ID 下載聊天室，存成「影片檔名.live_chat.json」；已有聊天室的會略過")
+e_fetch_vid, _ = add_row(tab_fetch, "影片網址或 ID", "fetch_vid", [],
+        hint="留空 = 從檔名取 11 碼影片 ID；單一檔案時可貼上 YouTube 網址或 ID")
+add_checks(tab_fetch, [("包含子資料夾", "fetch_recursive"), ("Dry-run（只預覽指令，不下載）", "fetch_dry"),
+                       ("完成後自動轉換成 htm（沿用「轉換」分頁設定；要先分類影片的話先不要勾）", "fetch_convert")])
+cf = ttk.Labelframe(tab_fetch, text="Cookies（會員限定影片需要）")
+cf.grid(row=nxt(tab_fetch), column=0, columnspan=3, sticky="ew", padx=6, pady=4)
+cf.columnconfigure(1, weight=1)
+rf = ttk.Frame(cf); rf.grid(row=0, column=0, columnspan=3, sticky="w", padx=6, pady=(4, 2))
+for val, text in COOKIE_SOURCES.items():
+    ttk.Radiobutton(rf, text=text, value=val, variable=V["cookie_source"],
+                    command=update_cookie_ui).pack(side="left", padx=(0, 8))
+cb_browser = ttk.Combobox(rf, textvariable=V["cookie_browser"], values=BROWSERS, state="readonly", width=10)
+cb_browser.pack(side="left")
+cb_browser.bind("<<ComboboxSelected>>", update_cookie_ui)
+_rows[cf] = 1
+e_cookie, b_cookie = add_row(cf, "cookies 檔案", "cookie_file",
+        [("選擇", lambda: pick("cookie_file", "file", [("cookies", "*.txt"), ("All", "*.*")]))],
+        hint="留空 = 本程式同資料夾的 cookies.txt（Netscape 格式）")
+chk_cookie_auto = ttk.Checkbutton(cf, text="只在偵測到需要登入／會員限定時才套用（取消勾選 = 每部都套用）",
+                                  variable=V["cookie_auto"], command=update_cookie_ui)
+chk_cookie_auto.grid(row=nxt(cf), column=0, columnspan=3, sticky="w", padx=6)
+cookie_lbl = tk.Label(cf, fg="#777777", font=("", 8), anchor="w", justify="left", wraplength=560)
+cookie_lbl.grid(row=nxt(cf), column=0, columnspan=3, sticky="w", padx=6, pady=(0, 4))
+ff = ttk.Frame(tab_fetch); ff.grid(row=nxt(tab_fetch), column=1, pady=8)
+btn_fetch = ttk.Button(ff, text="開始抓取", command=run_fetch); btn_fetch.pack(side="left", padx=(0, 8))
+btn_fstop = ttk.Button(ff, text="停止", command=stop_fetch, state="disabled"); btn_fstop.pack(side="left")
+fetch_single_ws = (e_fetch_vid,)
 
 # ---- 轉換 ----
 add_row(tab_conv, "影片檔 / 資料夾", "target",
@@ -2279,15 +2888,21 @@ for k in ("exe", "target", "chat_json", "set_list", "out_dir", "output", "offset
           "no_pic", "split", "dark", "id_match"):
     V[k].trace_add("write", refresh)
 V["target"].trace_add("write", on_target_change)
-for k in ("chat_target", "fix_target"):
+for k in ("chat_target", "fix_target", "fetch_target"):
     V[k].trace_add("write", refresh_tabs)
+for k in ("ytdlp", "deno"):
+    V[k].trace_add("write", update_tool_status)
+V["cookie_file"].trace_add("write", update_cookie_ui)
+auto_detect_tools(); update_tool_status(); update_cookie_ui()
+if fetch_migrated:
+    log(f"已匯入舊版聊天室補下載工具的設定（{OLD_FETCH_CFG.name}）")
 if cfg_err:
     log(f"設定檔讀取失敗，已改用預設值（原檔改名為 {CFG.name}.bad）: {cfg_err}")
 
 
 # ---- 拖曳加入檔案 ----
 # 放到某個欄位上 = 填入該欄位；放到視窗其他地方 = 依目前分頁與檔案類型自動判斷
-PATH_KEYS = ("exe", "target", "chat_json", "set_list", "out_dir", "chat_target", "play_target",
+PATH_KEYS = ("exe", "ytdlp", "deno", "fetch_target", "cookie_file", "target", "chat_json", "set_list", "out_dir", "chat_target", "play_target",
              "fix_target", "fix_json", "fix_alt_dir")
 
 
@@ -2298,8 +2913,11 @@ def drop_paths(ev):
 def classify_drop(tab, p):
     P = Path(p); n = P.name.lower()
     if n.endswith(".exe"):
-        return "exe"
-    if tab is tab_conv:
+        return "ytdlp" if "yt-dlp" in n or "yt_dlp" in n else "deno" if n.startswith("deno") else "exe"
+    if tab is tab_fetch:
+        if P.is_dir() or P.suffix.lower() in FETCH_EXTS: return "fetch_target"
+        if n.endswith(".txt"): return "cookie_file"
+    elif tab is tab_conv:
         if P.is_dir() or n.endswith(VIDEO_EXT + (".mkv",)): return "target"
         if n.endswith(".json"): return "chat_json"
         if n.endswith(".txt"): return "set_list"
@@ -2352,7 +2970,7 @@ def on_drop_window(ev):
 
 
 if HAS_DND:
-    for w in (root, nb, tab_conv, tab_chat, tab_fix, tab_play, txt):
+    for w in (root, nb, tab_fetch, tab_conv, tab_chat, tab_fix, tab_play, txt):
         w.drop_target_register(DND_FILES)
         w.dnd_bind("<<Drop>>", on_drop_window)
     for k in PATH_KEYS:

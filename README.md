@@ -1,9 +1,9 @@
 # chatplayer 操作面板
 
 為 [ting1322/chat-player](https://github.com/ting1322/chat-player) 製作的 Windows 圖形化操作介面。
-不需要手打命令列，用點選或拖曳就能把 yt-dlp 下載的直播影片與 `live_chat.json` 轉成可離線播放、聊天室會跟著影片捲動的 `.htm`。
+不需要手打命令列，用點選或拖曳就能把 yt-dlp / ytarchive 下載的直播影片與 `live_chat.json` 轉成可離線播放、聊天室會跟著影片捲動的 `.htm`。
 
-除了組合參數呼叫 `chatplayer.exe`，另外加上：YouTube 備援、純聊天室、修復舊 htm、滿版顯示、本機播放伺服器等功能。
+除了組合參數呼叫 `chatplayer.exe`，另外加上：抓聊天室（補下載）、YouTube 備援、純聊天室、修復舊 htm、滿版顯示、本機播放伺服器等功能。
 
 > 本專案是第三方的非官方 GUI，轉檔功能由原專案 chat-player 提供。
 
@@ -19,7 +19,9 @@
 
 ## 事前準備
 
-用 [yt-dlp](https://github.com/yt-dlp/yt-dlp) 下載影片時加上聊天室參數：
+影片已經下載好但沒有聊天室（例如用 ytarchive 錄的），可以用「抓聊天室」分頁補下載。
+
+或是用 [yt-dlp](https://github.com/yt-dlp/yt-dlp) 下載影片時直接加上聊天室參數：
 
 ```
 --write-subs --sub-langs live_chat
@@ -32,6 +34,7 @@ chat-player 只能播放 `mp4` / `webm`，`mkv` 無法在瀏覽器播放。
 
 | 分頁 | 用途 |
 |---|---|
+| 抓聊天室 | 用 yt-dlp 替已下載的影片補抓聊天室 json，支援會員限定（cookies） |
 | 轉換 | 影片 + 聊天室 json → htm，可單一檔案或整個資料夾批次處理 |
 | 純聊天室 | 只有聊天室 json、沒有影片時使用，htm 直接用 YouTube 嵌入播放 |
 | 修復 | 升級舊 htm 的播放器、補上顯示修正與 YouTube 備援、修復破圖、補時間偏移 |
@@ -40,13 +43,28 @@ chat-player 只能播放 `mp4` / `webm`，`mkv` 無法在瀏覽器播放。
 共用功能：
 
 - 主程式「下載最新版」會顯示進度並自動解壓；「版本」顯示目前 `chatplayer.exe` 的版本
+- yt-dlp / deno 可一鍵下載或更新；程式同資料夾或 PATH 裡有的話自動帶入（新版 yt-dlp 抓 YouTube 需要 deno 這類 JS 執行環境）
 - **拖曳加入**：檔案或資料夾放到欄位上就填入該欄位，放到其他地方依目前分頁與副檔名自動判斷
 - 視窗下方的紀錄區顯示執行過程、結果統計與錯誤
 - 設定自動存到 exe 旁的 `chatplayer_gui.json`
 
+### 抓聊天室
+
+替已經下載好的影片補下載聊天室紀錄（呼叫 yt-dlp）。
+
+- 選單一影片或整個資料夾（可含子資料夾），支援 mp4 / mkv / ts / webm / m4v / mov / flv / avi
+- 影片網址或 ID 留空 = 從檔名取 11 碼影片 ID
+- 已有聊天室的影片會略過；Dry-run 只列出指令不下載
+- **Cookies**：會員限定影片可用 cookies 檔案或瀏覽器（建議 Firefox）。預設只在偵測到會員限定時才帶 cookies 重試；cookies 檔案只交給 yt-dlp 暫時副本，原檔不會被改寫
+- 檔名過長無法存檔時，依序改存 `影片檔名.json`、`日期-影片ID.live_chat.json`，其他分頁都能自動配對
+- 可勾選完成後自動轉換成 htm（沿用「轉換」分頁的設定）
+- 第一次使用時會自動匯入舊版「YouTube 直播聊天室補下載工具」的設定
+
+轉換成 htm 時仍只支援 mp4 / webm。
+
 ### 轉換
 
-- chat json 留空時自動尋找：先找同檔名的 `.live_chat.json`，找不到再用檔名中的 11 碼影片 ID 比對
+- chat json 留空時自動尋找：先找同檔名的 `.live_chat.json` 或 `.json`，找不到再用檔名中的 11 碼影片 ID 比對
 - 同資料夾有 `set-list.txt` 時自動帶入時間軸
 - 即時顯示完整指令預覽，可一鍵複製
 - **加入 YouTube 備援**：播放時找不到本機影片，自動改用 YouTube 嵌入（需要檔名含影片 ID）
@@ -133,6 +151,9 @@ chat-player 1.2.0 以上產生（或升級）的 htm 已內建以下功能；更
 
 **舊的 htm 沒有黑白切換按鈕、直式影片顯示不正常？**
 主程式更新到 1.2.0 以上後，在修復分頁勾選「升級播放器」即可（滿版等功能已內建）；主程式是舊版時，勾選「升級播放器」與「套用顯示修正」。
+
+**抓聊天室失敗？**
+先按 yt-dlp 的「下載／更新」更新到最新版，並確認有 deno。會員限定影片需要設定 cookies；Chrome / Edge 新版常讀不到 cookies，建議用 Firefox 或匯出 `cookies.txt`。
 
 **聊天室時間和影片對不上？**
 產生時調整「時間偏移秒」；已產生的 htm 用修復分頁的「時間偏移秒」補上。
