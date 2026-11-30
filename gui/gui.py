@@ -12,7 +12,7 @@ except ImportError:
     TkinterDnD = None
 from pathlib import Path
 
-VERSION = "20261130"
+VERSION = "20261130v2"
 APP_DIR = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
 CFG = APP_DIR / "chatplayer_gui.json"
 ZIP_URL = "https://github.com/ting1322/chat-player/releases/latest/download/chatplayer-windows-x86-64.zip"
@@ -357,6 +357,28 @@ def rematch():
 def log(msg):
     txt.configure(state="normal"); txt.insert("end", msg + "\n")
     txt.see("end"); txt.configure(state="disabled")
+
+
+def export_log():
+    content = txt.get("1.0", "end-1c")
+    if not content.strip():
+        return messagebox.showinfo("提示", "紀錄是空的")
+    p = filedialog.asksaveasfilename(
+        title="匯出紀錄", defaultextension=".txt", initialdir=str(APP_DIR),
+        initialfile=time.strftime("chatplayer_log_%Y%m%d_%H%M%S.txt"),
+        filetypes=[("文字檔", "*.txt"), ("All", "*.*")])
+    if not p:
+        return
+    try:
+        header = f"chat-player GUI {VERSION}　匯出時間 {time.strftime('%Y-%m-%d %H:%M:%S')}\n\n"
+        Path(p).write_text(header + content.replace("\n", "\r\n") + "\r\n", "utf-8-sig")
+        log(f"紀錄已匯出：{p}")
+    except OSError as e:
+        messagebox.showerror("匯出失敗", str(e))
+
+
+def clear_log():
+    txt.configure(state="normal"); txt.delete("1.0", "end"); txt.configure(state="disabled")
 
 
 MB = 1024 * 1024
@@ -1878,7 +1900,16 @@ COOKIE_SOURCES = {"none": "不使用", "file": "cookies 檔案", "browser": "瀏
 AUTH_HINTS = ["join this channel", "members-only", "members only", "this video is available to this channel",
               "sign in to confirm your age", "please sign in", "sign in to view this video",
               "this is a private video", "video is private", "this video requires payment", "premieres in"]
+# 不會因重抓而改變的錯誤：「重抓失敗項目」不列入
+PERM_ERRORS = ["private video", "video is private", "video unavailable", "video is unavailable",
+               "video is not available", "this video has been removed", "no longer available",
+               "has been terminated", "this video does not exist"]
+# YouTube 暫時性錯誤（cookies 工作階段輪替、請求太頻繁等）：等一下自動重試
+TRANSIENT_ERRORS = ["page needs to be reloaded", "http error 429", "too many requests",
+                    "http error 503", "timed out", "connection reset", "remote end closed connection"]
+RETRY_WAITS = (10, 30)  # 自動重試前等待秒數（次數 = 長度）
 fetch_stop = threading.Event()
+fetch_failed = []  # 上次抓取可重抓的失敗項目：(影片 Path, 影片 ID)
 
 
 def fetch_videos(folder, recursive):
@@ -2105,16 +2136,36 @@ def convert_after_fetch(s, video, chat):
     return True
 
 
-def run_fetch():
+def is_retryable(reason):
+    r = reason.lower()
+    return not any(h in r for h in PERM_ERRORS)
+
+
+def update_retry_btn():
+    btn_fretry.configure(text=f"重抓失敗項目（{len(fetch_failed)}）" if fetch_failed else "重抓失敗項目",
+                         state="normal" if fetch_failed and str(btn_fetch["state"]) != "disabled" else "disabled")
+
+
+def retry_fetch():
+    if not fetch_failed:
+        return messagebox.showinfo("提示", "沒有可重抓的失敗項目")
+    run_fetch(retry=list(fetch_failed))
+
+
+def run_fetch(retry=None):
+    """retry：只重抓這些 (影片 Path, ID)，沿用目前的 cookies 等設定"""
     s = snap()
     t = Path(s["fetch_target"]) if s["fetch_target"] else None
-    if not t or not t.exists(): return messagebox.showerror("無法執行", "找不到影片檔或資料夾")
+    if retry is None and (not t or not t.exists()): return messagebox.showerror("無法執行", "找不到影片檔或資料夾")
+    if retry is not None:
+        retry = [(v, vid) for v, vid in retry if v.exists()]
+        if not retry: return messagebox.showerror("無法執行", "失敗項目的影片檔都已不存在")
     s["_ytdlp"], s["_deno"] = ytdlp_path(), deno_path()
     if not s["_ytdlp"]: return messagebox.showerror("無法執行", "找不到 yt-dlp，請在上方選擇或下載")
     if s["fetch_convert"] and not s["fetch_dry"] and not Path(s["exe"]).is_file():
         return messagebox.showerror("無法執行", "勾選了自動轉換，但找不到 chatplayer.exe")
     manual = None
-    if t.is_file():
+    if retry is None and t.is_file():
         if t.suffix.lower() not in FETCH_EXTS:
             return messagebox.showerror("無法執行", "請選擇影片檔")
         manual = parse_vid(s["fetch_vid"])
@@ -2139,23 +2190,31 @@ def run_fetch():
         dry = s["fetch_dry"]
         cnt = dict(ok=0, skip=0, no_chat=0, failed=0, noid=0, conv=0)
         no_chat, failed, noid, renamed = [], [], [], []
+        retry_next = []  # 這次可重抓的失敗項目
         try:
-            folder = t.parent if t.is_file() else t
-            recursive = s["fetch_recursive"] and t.is_dir()
-            videos = [t] if t.is_file() else sorted(fetch_videos(t, recursive))
-            id_map = {}
-            for v in videos:
-                vid = manual if (manual and v == t) else extract_id(v.stem)
-                if vid: id_map[vid] = v
+            if retry is not None:
+                videos = [v for v, _ in retry]
+                id_of = {v: vid for v, vid in retry}
+                folders = sorted({str(v.parent) for v in videos})
+                recursive = False
+            else:
+                folder = t.parent if t.is_file() else t
+                recursive = s["fetch_recursive"] and t.is_dir()
+                videos = [t] if t.is_file() else sorted(fetch_videos(t, recursive))
+                id_of = {v: (manual if (manual and v == t) else extract_id(v.stem)) for v in videos}
+                folders = [str(folder)]
+            id_map = {vid: v for v, vid in id_of.items() if vid}
             if not dry:
-                rec, rm = cleanup_fetch_tmp(str(folder), recursive, id_map)
-                for r in rec: q.put(f"復原先前已下載但未改名的聊天室：{Path(r).name}")
-                if rm: q.put(f"清除 {rm} 個不完整的暫存檔")
-            q.put(f"共 {len(videos)} 部影片" + ("（Dry-run：只預覽指令，不下載）" if dry else ""))
+                for fd in folders:
+                    rec, rm = cleanup_fetch_tmp(fd, recursive, id_map)
+                    for r in rec: q.put(f"復原先前已下載但未改名的聊天室：{Path(r).name}")
+                    if rm: q.put(f"清除 {rm} 個不完整的暫存檔")
+            q.put(("重抓上次失敗的項目：" if retry is not None else "") + f"共 {len(videos)} 部影片"
+                  + ("（Dry-run：只預覽指令，不下載）" if dry else ""))
             for n, v in enumerate(videos, 1):
                 if fetch_stop.is_set():
                     q.put("已停止"); break
-                vid = manual if (manual and v == t) else extract_id(v.stem)
+                vid = id_of.get(v)
                 have = existing_chat(v, vid)
                 if have:
                     q.put(f"[{n}/{len(videos)}] 略過（已有聊天室 {have.name}）：{v.name}")
@@ -2169,29 +2228,45 @@ def run_fetch():
                 if st in ("error", "no_chat") and cookie_args and not force and any(
                         h in out.lower() for h in AUTH_HINTS):
                     q.put("  偵測到需要登入／會員資格，改用 cookies 重試")
+                    force = True
                     st, tmp, out = download_chat(s, vid, str(v.parent), cookie_args, dry)
+                for wait in RETRY_WAITS:  # 暫時性錯誤：等一下再試
+                    if st != "error" or dry or not any(h in out.lower() for h in TRANSIENT_ERRORS):
+                        break
+                    q.put(f"  暫時性錯誤：{error_reason(out)}；{wait} 秒後重試")
+                    if fetch_stop.wait(wait):
+                        st = "stopped"; break
+                    st, tmp, out = download_chat(s, vid, str(v.parent), cookie_args if force else [], dry)
                 if st == "stopped":
                     q.put("已停止"); break
                 if dry:
                     continue
                 if st == "error":
                     r = error_reason(out); q.put(f"  失敗：{r}")
-                    cnt["failed"] += 1; failed.append((v.name, r)); continue
+                    cnt["failed"] += 1; failed.append((v.name, r))
+                    if is_retryable(r): retry_next.append((v, vid))
+                    continue
                 if st == "no_chat":
                     q.put("  沒有聊天室重播可下載（可能非直播、聊天室關閉或影片下架）")
                     cnt["no_chat"] += 1; no_chat.append(v.name); continue
                 dest, note = finalize_chat(tmp, v, vid)
                 if not dest:
-                    q.put(f"  失敗：{note}"); cnt["failed"] += 1; failed.append((v.name, note)); continue
+                    q.put(f"  失敗：{note}"); cnt["failed"] += 1; failed.append((v.name, note))
+                    retry_next.append((v, vid)); continue
                 cnt["ok"] += 1
                 q.put(f"  完成：{dest.name}" + (f"（{note}）" if note else ""))
                 if note: renamed.append(dest.name)
                 if s["fetch_convert"] and convert_after_fetch(s, v, dest):
                     cnt["conv"] += 1
             if not dry:
-                rec, rm = cleanup_fetch_tmp(str(folder), recursive, id_map)
-                for r in rec: q.put(f"復原聊天室：{Path(r).name}")
-                if rm: q.put(f"清除 {rm} 個不完整的暫存檔")
+                if retry is not None and fetch_stop.is_set():  # 重抓中途停止：沒輪到的保留，下次可繼續重抓
+                    done_v = {x for x, _ in retry_next} | set(videos[:n - 1] if videos else [])
+                    retry_next.extend((v, vid) for v, vid in retry if v not in done_v and v not in
+                                      {x for x, _ in retry_next})
+                for fd in folders:
+                    rec, rm = cleanup_fetch_tmp(fd, recursive, id_map)
+                    for r in rec: q.put(f"復原聊天室：{Path(r).name}")
+                    if rm: q.put(f"清除 {rm} 個不完整的暫存檔")
                 q.put("—— 抓聊天室結果 ——")
                 q.put(f"成功 {cnt['ok']}" + (f"（已轉換 {cnt['conv']}）" if s["fetch_convert"] else "")
                       + f"｜已有略過 {cnt['skip']}｜沒有聊天室 {cnt['no_chat']}｜取不到 ID {cnt['noid']}｜失敗 {cnt['failed']}")
@@ -2203,11 +2278,18 @@ def run_fetch():
                 if failed:
                     q.put(f"失敗（{len(failed)}）：")
                     for name, r in failed: q.put(f"  {name}\n      原因：{r}")
+                    perm = len(failed) - len([1 for x in failed if is_retryable(x[1])])
+                    if perm:
+                        q.put(f"其中 {perm} 個為私人／已下架影片，不列入重抓")
+                if retry_next:
+                    q.put(f"可按「重抓失敗項目（{len(retry_next)}）」只重抓失敗的影片"
+                          "（若一直出現 The page needs to be reloaded：關閉 Firefox 再試，或改用匯出的 cookies.txt）")
+                fetch_failed[:] = retry_next
         except Exception as e:
             q.put(f"抓聊天室失敗: {e}")
         finally:
             def done():
-                set_busy(False); btn_fstop.configure(state="disabled")
+                set_busy(False); btn_fstop.configure(state="disabled"); update_retry_btn()
             ui(done)
     threading.Thread(target=work, daemon=True).start()
 
@@ -2243,6 +2325,7 @@ def set_busy(b):
     st = "disabled" if b else "normal"
     for w in (btn_run, btn_chat, btn_fix, btn_apply, btn_fetch):
         w.configure(state=st)
+    update_retry_btn()
 
 
 def post_process(htm, s, vid=None, force=False, vertical=False):
@@ -2812,7 +2895,8 @@ cookie_lbl = tk.Label(cf, fg="#777777", font=("", 8), anchor="w", justify="left"
 cookie_lbl.grid(row=nxt(cf), column=0, columnspan=3, sticky="w", padx=6, pady=(0, 4))
 ff = ttk.Frame(tab_fetch); ff.grid(row=nxt(tab_fetch), column=1, pady=8)
 btn_fetch = ttk.Button(ff, text="開始抓取", command=run_fetch); btn_fetch.pack(side="left", padx=(0, 8))
-btn_fstop = ttk.Button(ff, text="停止", command=stop_fetch, state="disabled"); btn_fstop.pack(side="left")
+btn_fstop = ttk.Button(ff, text="停止", command=stop_fetch, state="disabled"); btn_fstop.pack(side="left", padx=(0, 8))
+btn_fretry = ttk.Button(ff, text="重抓失敗項目", command=retry_fetch, state="disabled"); btn_fretry.pack(side="left")
 fetch_single_ws = (e_fetch_vid,)
 
 # ---- 轉換 ----
@@ -2932,8 +3016,11 @@ tk.Label(tab_play, justify="left", anchor="w", fg="#777777", font=("", 8), wrapl
 
 # ---- 紀錄 ----
 txt = tk.Text(root, height=12, state="disabled", wrap="word")
-txt.grid(row=2, column=0, sticky="nsew", padx=6, pady=(0, 6))
+txt.grid(row=2, column=0, sticky="nsew", padx=6, pady=(0, 2))
 root.rowconfigure(2, weight=1)
+lbf = ttk.Frame(root); lbf.grid(row=3, column=0, sticky="e", padx=6, pady=(0, 6))
+ttk.Button(lbf, text="匯出紀錄…", command=export_log).pack(side="left", padx=(0, 4))
+ttk.Button(lbf, text="清除紀錄", command=clear_log).pack(side="left")
 
 for k in ("exe", "target", "chat_json", "set_list", "out_dir", "output", "offset",
           "no_pic", "split", "dark", "id_match"):

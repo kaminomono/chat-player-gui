@@ -45,7 +45,7 @@ chat-player 只能播放 `mp4` / `webm`，`mkv` 無法在瀏覽器播放。
 - 主程式「下載最新版」會顯示進度並自動解壓；「版本」顯示目前 `chatplayer.exe` 的版本
 - yt-dlp / deno 可一鍵下載或更新；程式同資料夾或 PATH 裡有的話自動帶入（新版 yt-dlp 抓 YouTube 需要 deno 這類 JS 執行環境）
 - **拖曳加入**：檔案或資料夾放到欄位上就填入該欄位，放到其他地方依目前分頁與副檔名自動判斷
-- 視窗下方的紀錄區顯示執行過程、結果統計與錯誤
+- 視窗下方的紀錄區顯示執行過程、結果統計與錯誤，可「匯出紀錄」存成 .txt
 - 設定自動存到 exe 旁的 `chatplayer_gui.json`
 
 ### 抓聊天室
@@ -57,6 +57,8 @@ chat-player 只能播放 `mp4` / `webm`，`mkv` 無法在瀏覽器播放。
 - 選單一影片或整個資料夾（可含子資料夾），支援 mp4 / mkv / ts / webm / m4v / mov / flv / avi
 - 影片網址或 ID 留空 = 從檔名取 11 碼影片 ID
 - 已有聊天室的影片會略過；Dry-run 只列出指令不下載
+- 暫時性錯誤（`The page needs to be reloaded`、HTTP 429 / 503、逾時）會等 10 秒、30 秒自動重試
+- **重抓失敗項目**：只重新抓上次失敗的影片；私人、已下架或不存在的影片不列入
 - **Cookies**：會員限定影片可用 cookies 檔案或瀏覽器（建議 Firefox）。預設只在偵測到會員限定時才帶 cookies 重試；cookies 檔案只交給 yt-dlp 暫時副本，原檔不會被改寫
 - 檔名過長無法存檔時，依序改存 `影片檔名.json`、`日期-影片ID.live_chat.json`，其他分頁都能自動配對
 - 可勾選完成後自動轉換成 htm（沿用「轉換」分頁的設定）
@@ -160,6 +162,7 @@ chat-player 1.2.0 以上產生（或升級）的 htm 已內建以下功能；更
 
 **抓聊天室失敗？**
 先按 yt-dlp 的「下載／更新」更新到最新版，並確認有 deno。會員限定影片需要設定 cookies；Chrome / Edge 新版常讀不到 cookies，建議用 Firefox 或匯出 `cookies.txt`。
+一直出現 `The page needs to be reloaded` 時，通常是 cookies 工作階段被瀏覽器輪替或請求太頻繁：先關閉 Firefox 再按「重抓失敗項目」，或改用匯出的 `cookies.txt`。
 
 **聊天室時間和影片對不上？**
 產生時調整「時間偏移秒」；已產生的 htm 用修復分頁的「時間偏移秒」補上。
