@@ -12,7 +12,7 @@ except ImportError:
     TkinterDnD = None
 from pathlib import Path
 
-VERSION = "20261129"
+VERSION = "20261130"
 APP_DIR = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
 CFG = APP_DIR / "chatplayer_gui.json"
 ZIP_URL = "https://github.com/ting1322/chat-player/releases/latest/download/chatplayer-windows-x86-64.zip"
@@ -939,7 +939,8 @@ def backup_htm(p):
 # 當初下載失敗的圖片則仍是線上網址，可直接重抓。
 # ====================================================================
 PRE_RE = re.compile(r'(<pre id="live-chat-json-text">)(.*?)(</pre>)', re.S)
-CAT_NAME = {"badge": "會員徽章", "member_emoji": "會員貼圖", "emoji": "表情符號", "sticker": "超級貼圖"}
+CAT_NAME = {"badge": "會員徽章", "member_emoji": "會員貼圖", "emoji": "表情符號", "sticker": "超級貼圖",
+            "removed": "已移除貼圖"}
 IMG_EXTS = (".png", ".webp", ".svg", ".jpg", ".gif", ".bmp")
 
 
@@ -1362,6 +1363,37 @@ def repair_images(htm, cl, src_json, dl, alts=()):
         if ms is not None and (g["first"] is None or ms < g["first"]):
             g["first"] = ms
     return st, fails
+
+
+REMOVED_IDENT = "removed:□"  # YouTube 已移除的會員貼圖：聊天室資料只剩文字「□」，沒有 ID 與網址
+
+
+def find_removed_emoji(cl):
+    """找出被 YouTube 換成「□」的貼圖（直播主刪除／替換會員貼圖後，重新下載的聊天室只剩 {"text": "□"}）。
+    沒有任何可辨識資訊，無法自動或手動還原；回傳 (次數, 首次出現毫秒)"""
+    count, first = 0, None
+
+    def walk(o):
+        nonlocal count
+        n = 0
+        if isinstance(o, dict):
+            runs = o.get("runs")
+            if isinstance(runs, list):
+                n += sum(1 for r in runs if isinstance(r, dict) and r.get("text") == "□" and len(r) == 1)
+            for v in o.values():
+                n += walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                n += walk(v)
+        return n
+    for o in cl.objs.values():
+        n = walk(o)
+        if n:
+            count += n
+            ms = msg_time_ms(o)
+            if ms is not None and (first is None or ms < first):
+                first = ms
+    return count, first
 
 
 def msg_time_ms(o):
@@ -2442,7 +2474,8 @@ def run_fix():
         _valid_cache.clear()
         alt_same = {}  # htm 所在資料夾 -> AltIndex
         alt_extra = AltIndex(s["fix_alt_dir"], recursive=True) if s["fix_alt_dir"] else None
-        summary = dict(yt=0, noid=[], skip=[], fixed=0, failed=0, nojson=[], up=0, uperr=[], corrupt=0, alt=0)
+        summary = dict(yt=0, noid=[], skip=[], fixed=0, failed=0, nojson=[], up=0, uperr=[], corrupt=0, alt=0,
+                       removed=0, removed_htm=0)
         groups = {}
         tpls = {}
         res_done = set()
@@ -2530,6 +2563,14 @@ def run_fix():
                                                               htms={}, chosen=None))
                             G["count"] += g["count"]
                             G["htms"][str(h)] = dict(count=g["count"], first=g["first"])
+                        rc, rfirst = find_removed_emoji(cl)
+                        if rc:
+                            summary["removed"] += rc; summary["removed_htm"] += 1
+                            notes.append(f"YouTube 已移除的貼圖（□）{rc} 處，無法還原")
+                            G = groups.setdefault(REMOVED_IDENT, dict(
+                                cat="removed", label="YouTube 已移除的貼圖（顯示為 □）", count=0, htms={}, chosen=None))
+                            G["count"] += rc
+                            G["htms"][str(h)] = dict(count=rc, first=rfirst)
                     except ValueError as e:
                         notes.append(f"圖片略過：{e}")
                 if new != html:
@@ -2560,8 +2601,13 @@ def run_fix():
                 for x in summary["nojson"]: q.put("  " + x)
             if summary["skip"]:
                 q.put(f"非 chat-player 的 htm，已略過：{', '.join(summary['skip'])}")
-            if groups:
-                q.put(f"有 {len(groups)} 種圖片需要手動指定，請在下方清單選擇圖片後按「套用手動指定」")
+            if summary["removed"]:
+                q.put(f"YouTube 已移除的貼圖（□）：{summary['removed']} 處，{summary['removed_htm']} 部影片。"
+                      "直播主刪除或替換會員貼圖後，YouTube 提供的聊天室只剩「□」文字，沒有貼圖 ID 與網址，無法還原；"
+                      "只有以前下載、仍保留原貼圖的 .live_chat.json 才能找回：用那份 json 重新轉換 htm")
+            n_manual = sum(1 for k in groups if k != REMOVED_IDENT)
+            if n_manual:
+                q.put(f"有 {n_manual} 種圖片需要手動指定，請在下方清單選擇圖片後按「套用手動指定」")
         except Exception as e:
             q.put(f"修復失敗: {e}")
         finally:
@@ -2582,14 +2628,14 @@ def refresh_tree():
     opened = {tree_rows[i][0] for i in tree.get_children() if i in tree_rows and tree.item(i, "open")}
     tree.delete(*tree.get_children())
     tree_rows.clear()
-    order = {"badge": 0, "member_emoji": 1, "sticker": 2, "emoji": 3}
+    order = {"badge": 0, "member_emoji": 1, "sticker": 2, "emoji": 3, "removed": 8}
     for n, (ident, g) in enumerate(sorted(manual_groups.items(),
                                           key=lambda x: (order.get(x[1]["cat"], 9), x[1]["label"]))):
         pid = f"g{n}"
         tree_rows[pid] = (ident, None)
         tree.insert("", "end", iid=pid, open=ident in opened or len(g["htms"]) <= 3, values=(
             CAT_NAME.get(g["cat"], g["cat"]), g["label"], g["count"], f"{len(g['htms'])} 部",
-            Path(g["chosen"]).name if g["chosen"] else "（略過）"))
+            "（無法還原）" if ident == REMOVED_IDENT else Path(g["chosen"]).name if g["chosen"] else "（略過）"))
         # 子項目：用到這張圖的影片（依影片名稱排序）
         for m, (h, d) in enumerate(sorted(g["htms"].items(), key=lambda x: video_name(x[0]).lower())):
             cid = f"{pid}_{m}"
@@ -2610,6 +2656,11 @@ def selected_idents():
 
 def choose_image():
     sel = selected_idents()
+    if REMOVED_IDENT in sel:
+        sel.remove(REMOVED_IDENT)
+        if not sel:
+            return messagebox.showinfo("無法指定", "「YouTube 已移除的貼圖」在聊天室資料中只剩 □ 文字，"
+                                                "無法分辨原本是哪一張貼圖，所以不能指定圖片。")
     if not sel: return messagebox.showinfo("提示", "請先在清單中選擇項目（可多選）")
     p = filedialog.askopenfilename(title="選擇替代圖片",
                                    filetypes=[("圖片", "*.png *.webp *.gif *.jpg *.jpeg *.svg *.bmp"), ("All", "*.*")])
