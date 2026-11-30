@@ -12,7 +12,7 @@ except ImportError:
     TkinterDnD = None
 from pathlib import Path
 
-VERSION = "20261130v2"
+VERSION = "20261130v3"
 APP_DIR = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
 CFG = APP_DIR / "chatplayer_gui.json"
 ZIP_URL = "https://github.com/ting1322/chat-player/releases/latest/download/chatplayer-windows-x86-64.zip"
@@ -151,10 +151,51 @@ def looks_like_id(s, sep=""):
     符合任一條件才視為 ID：
     - 含數字，或有小寫緊接大寫（dQw4...）
     - 前面以 - 分隔（yt-dlp 預設檔名「標題-ID」）且同時有大小寫字母
-      （例如 -UDJv_Qqohg、s_Fwa_POn_I：沒有數字、大小寫之間又隔著 _）"""
+      （例如 -UDJv_Qqohg、s_Fwa_POn_I：沒有數字、大小寫之間又隔著 _）
+    - 前面以 - 分隔、全大寫且中間夾著 - 或 _（例如 -VNJTMFDTX-U）
+    檔名判斷不出來時，轉換／修復會再從聊天室資料取 ID（id_from_chat）"""
     if re.search(r"\d", s) or re.search(r"[a-z][A-Z]", s):
         return True
-    return sep == "-" and bool(re.search(r"[A-Z]", s)) and bool(re.search(r"[a-z]", s))
+    if sep != "-" or not re.search(r"[A-Z]", s):
+        return False
+    return bool(re.search(r"[a-z]", s)) or bool(re.search(r"[A-Z][-_][A-Z]", s))
+
+
+ID_PARAM_RE = re.compile(r'"params":\s*"([A-Za-z0-9_%=-]{40,})"')
+
+
+def id_from_chat(text, tries=30):
+    """從聊天室資料（.live_chat.json 或 htm 內嵌的聊天室）取得影片 ID。
+    每則訊息的 contextMenuEndpoint.params 是兩層 base64 的 protobuf，其中有 11 碼影片 ID；
+    取前幾則中出現最多次的，避免單則解碼誤判。取不到回傳 None"""
+    import base64
+    from collections import Counter
+    cnt = Counter()
+    for p in ID_PARAM_RE.findall(text)[:tries]:
+        try:
+            outer = base64.urlsafe_b64decode(urllib.parse.unquote(p) + "==")
+        except (ValueError, TypeError):
+            continue
+        for inner in re.findall(rb"[A-Za-z0-9_=-]{20,}", outer):
+            try:
+                d = base64.urlsafe_b64decode(inner.rstrip(b"=") + b"==")
+            except (ValueError, TypeError):
+                continue
+            for m in re.findall(rb"\x0b([A-Za-z0-9_-]{11})", d):
+                cnt[m.decode()] += 1
+    if not cnt:
+        return None
+    vid, n = cnt.most_common(1)[0]
+    return vid if n >= 2 or len(cnt) == 1 else None
+
+
+def chat_head(p, size=1_000_000):
+    """讀聊天室 json／htm 開頭一段（取 ID 用，不必整個讀進來）"""
+    try:
+        with open(p, encoding="utf-8", errors="replace") as f:
+            return f.read(size)
+    except OSError:
+        return ""
 
 
 def extract_id(stem):
@@ -928,7 +969,18 @@ def id_from_htm(p, html):
     stem = Path(p).stem
     if stem.lower().endswith(VIDEO_EXT):
         stem = Path(stem).stem
-    return extract_id(stem)
+    return extract_id(stem) or id_from_chat(html)
+
+
+def vid_for_new_htm(video_stem, htm):
+    """產生 htm 後要加 YouTube 備援用的 ID：先看檔名，判斷不出來再從 htm 內嵌的聊天室取"""
+    vid = extract_id(video_stem)
+    if not vid:
+        try:
+            vid = id_from_chat(read_text(htm))
+        except OSError:
+            vid = None
+    return vid
 
 
 def read_text(p):
@@ -2128,7 +2180,7 @@ def convert_after_fetch(s, video, chat):
     htm = htm_out_path(s2, video, Path(video).parent)
     try:
         fix_nopic_offset(htm, s2)
-        vid = extract_id(Path(video).stem) if s2["yt_fallback"] else None
+        vid = vid_for_new_htm(Path(video).stem, htm) if s2["yt_fallback"] else None
         post_process(htm, s2, vid, vertical=guess_vertical(Path(video).stem))
     except Exception as e:
         q.put(f"  加入顯示修正／YouTube 備援失敗: {e}")
@@ -2394,7 +2446,7 @@ def run():
                 fix_nopic_offset(htm, s)
             except Exception as e:
                 q.put(f"補套用時間偏移失敗（{htm.name}）: {e}")
-            vid = extract_id(Path(video).stem) if s["yt_fallback"] else None
+            vid = vid_for_new_htm(Path(video).stem, htm) if s["yt_fallback"] else None
             if s["yt_fallback"] and not vid:
                 no_id.append(htm.name)
             try:
@@ -2474,7 +2526,7 @@ def run_chat():
         try:
             for j in jobs:
                 stem = chat_stem(j.name)
-                vid = manual or extract_id(stem)
+                vid = manual or extract_id(stem) or id_from_chat(chat_head(j))
                 if not vid:
                     no_id.append(j.name); continue
                 out = j.parent / (stem + ".htm")
