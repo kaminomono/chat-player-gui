@@ -7,6 +7,16 @@
 
 > 本專案是第三方的非官方 GUI，轉檔功能由原專案 chat-player 提供。
 
+### 播放效果
+
+<img src="docs/screenshots/player.webp" alt="產生的 htm 播放畫面：左側影片、右側同步捲動的聊天室（滿版顯示）">
+
+產生的 htm 用瀏覽器開啟後，影片在左、聊天室在右並跟著影片時間捲動，會員貼圖與徽章都能離線顯示（圖為滿版顯示、直式影片）。
+
+<sub>畫面擷取自 [白河しらせ](https://www.youtube.com/channel/UCpa3ff1zCBfEqua3xD9pXsg) 的直播，著作權屬原頻道所有。</sub>
+
+### 操作介面
+
 <img src="docs/screenshots/convert.png" width="600" alt="轉換分頁">
 
 ## 下載與執行
