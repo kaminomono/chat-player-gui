@@ -172,7 +172,8 @@ chat-player 1.2.0 以上產生（或升級）的 htm 已內建以下功能；更
 
 **抓聊天室失敗？**
 先按 yt-dlp 的「下載／更新」更新到最新版，並確認有 deno。會員限定影片需要設定 cookies；Chrome / Edge 新版常讀不到 cookies，建議用 Firefox 或匯出 `cookies.txt`。
-一直出現 `The page needs to be reloaded` 時，通常是 cookies 工作階段被瀏覽器輪替或請求太頻繁：先關閉 Firefox 再按「重抓失敗項目」，或改用匯出的 `cookies.txt`。
+一直出現 `The page needs to be reloaded` 時，最常見的原因是 yt-dlp 版本太舊（YouTube 改版後，舊版帶 cookies 時會出現這個錯誤）：先按 yt-dlp 的「下載／更新」更新到最新版，仍不行再關閉 Firefox 後按「重抓失敗項目」，或改用匯出的 `cookies.txt`。
+開始抓取時紀錄區會列出實際使用的 yt-dlp 路徑與版本，版本超過 30 天會提醒更新。
 
 **聊天室時間和影片對不上？**
 產生時調整「時間偏移秒」；已產生的 htm 用修復分頁的「時間偏移秒」補上。

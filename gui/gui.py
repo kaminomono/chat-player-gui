@@ -12,7 +12,7 @@ except ImportError:
     TkinterDnD = None
 from pathlib import Path
 
-VERSION = "20261130v3"
+VERSION = "20261205"
 APP_DIR = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
 CFG = APP_DIR / "chatplayer_gui.json"
 ZIP_URL = "https://github.com/ting1322/chat-player/releases/latest/download/chatplayer-windows-x86-64.zip"
@@ -1830,6 +1830,35 @@ def deno_path():
     return p if p and (Path(p).is_file() or shutil.which(p)) else ""
 
 
+def deno_found_by_ytdlp(ytdlp, deno):
+    """yt-dlp 自己會找 PATH 與 yt-dlp 同資料夾的 deno；找得到就不必加 --js-runtimes（與舊版補下載工具相同）"""
+    yp = Path(ytdlp) if Path(ytdlp).is_file() else Path(shutil.which(ytdlp) or ytdlp)
+    if any((yp.parent / n).is_file() for n in ("deno.exe", "deno")):
+        return True
+    w = shutil.which("deno")
+    try:
+        return bool(w) and os.path.samefile(w, deno)
+    except OSError:
+        return False
+
+
+def ytdlp_info(ytdlp):
+    """回傳 (版本字串, 距今天數)；yt-dlp 版本號是發布日期（例如 2026.11.20），取不到時天數為 None"""
+    try:
+        r = subprocess.run([ytdlp, "--version"], capture_output=True, timeout=20, creationflags=NOWIN)
+        ver = (r.stdout or r.stderr).decode("utf-8", "replace").strip().splitlines()[0]
+    except Exception as e:
+        return f"無法取得（{e}）", None
+    m = re.match(r"(\d{4})\.(\d{1,2})\.(\d{1,2})", ver)
+    if not m:
+        return ver, None
+    try:
+        import datetime
+        return ver, (datetime.date.today() - datetime.date(*map(int, m.groups()))).days
+    except ValueError:
+        return ver, None
+
+
 def auto_detect_tools():
     if not ytdlp_path():
         found = detect_tool("yt-dlp")
@@ -2130,7 +2159,7 @@ def download_chat(s, vid, folder, cookie_args, dry):
     cmd = [s["_ytdlp"], "--skip-download", "--write-subs", "--sub-langs", "live_chat",
            "--encoding", "utf-8", "--no-warnings", "--no-progress",
            "-o", os.path.join(folder, tmp_name + ".%(ext)s"), f"https://www.youtube.com/watch?v={vid}"]
-    if s["_deno"]:
+    if s["_deno"] and s.get("_deno_flag"):  # yt-dlp 自己找不到 deno 時才指定路徑
         cmd[1:1] = ["--js-runtimes", "deno:" + s["_deno"]]
     cmd[1:1] = cookie_args
     if dry:
@@ -2214,6 +2243,7 @@ def run_fetch(retry=None):
         if not retry: return messagebox.showerror("無法執行", "失敗項目的影片檔都已不存在")
     s["_ytdlp"], s["_deno"] = ytdlp_path(), deno_path()
     if not s["_ytdlp"]: return messagebox.showerror("無法執行", "找不到 yt-dlp，請在上方選擇或下載")
+    s["_deno_flag"] = bool(s["_deno"]) and not deno_found_by_ytdlp(s["_ytdlp"], s["_deno"])
     if s["fetch_convert"] and not s["fetch_dry"] and not Path(s["exe"]).is_file():
         return messagebox.showerror("無法執行", "勾選了自動轉換，但找不到 chatplayer.exe")
     manual = None
@@ -2261,6 +2291,13 @@ def run_fetch(retry=None):
                     rec, rm = cleanup_fetch_tmp(fd, recursive, id_map)
                     for r in rec: q.put(f"復原先前已下載但未改名的聊天室：{Path(r).name}")
                     if rm: q.put(f"清除 {rm} 個不完整的暫存檔")
+            # 記錄實際使用的 yt-dlp 與 deno，方便判斷問題（不同工具可能用到不同版本的 yt-dlp）
+            ver, age = ytdlp_info(s["_ytdlp"])
+            q.put(f"使用 yt-dlp：{s['_ytdlp']}（版本 {ver}）")
+            q.put("使用 deno：" + (f"{s['_deno']}（以 --js-runtimes 指定）" if s["_deno_flag"]
+                                   else f"{s['_deno']}（yt-dlp 自動找到）" if s["_deno"] else "未找到"))
+            if age is not None and age > 30:
+                q.put(f"[提醒] yt-dlp 版本已是 {age} 天前發布，YouTube 經常變動，建議先按 yt-dlp 的「下載／更新」")
             q.put(("重抓上次失敗的項目：" if retry is not None else "") + f"共 {len(videos)} 部影片"
                   + ("（Dry-run：只預覽指令，不下載）" if dry else ""))
             for n, v in enumerate(videos, 1):
@@ -2335,7 +2372,8 @@ def run_fetch(retry=None):
                         q.put(f"其中 {perm} 個為私人／已下架影片，不列入重抓")
                 if retry_next:
                     q.put(f"可按「重抓失敗項目（{len(retry_next)}）」只重抓失敗的影片"
-                          "（若一直出現 The page needs to be reloaded：關閉 Firefox 再試，或改用匯出的 cookies.txt）")
+                          "（若一直出現 The page needs to be reloaded：先按 yt-dlp 的「下載／更新」更新到最新版；"
+                          "仍不行再關閉 Firefox 重試，或改用匯出的 cookies.txt）")
                 fetch_failed[:] = retry_next
         except Exception as e:
             q.put(f"抓聊天室失敗: {e}")

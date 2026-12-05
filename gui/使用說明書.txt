@@ -1,5 +1,5 @@
 ﻿chat-player 操作面板 使用說明書
-版本：20261130v3
+版本：20261205
 
 把 yt-dlp / ytarchive 下載的直播影片與聊天室紀錄（.live_chat.json），透過 chat-player 產生可離線播放、
 聊天室會跟著影片捲動的網頁（.htm）。本程式是 chat-player 的圖形介面，另外加上：
@@ -71,6 +71,9 @@
   deno 建議放在 yt-dlp 旁邊，yt-dlp 會自動找到；放在其他位置時程式會自動以 --js-runtimes 指定
 - 版本：顯示目前版本
 - 下方會顯示是否找到兩個程式。新版 yt-dlp 抓 YouTube 需要 JS 執行環境，沒有 deno 時部分影片可能抓不到
+- 開始抓聊天室時，紀錄區會先列出實際使用的 yt-dlp 路徑與版本、deno 的位置；
+  yt-dlp 版本超過 30 天會提醒更新（YouTube 經常變動，舊版常出現各種錯誤）
+- deno 在 yt-dlp 旁邊或系統 PATH 時由 yt-dlp 自動使用；放在其他位置時才以 --js-runtimes 指定
 
 【拖曳加入檔案】
 可以把檔案或資料夾直接拖進視窗：
@@ -141,8 +144,9 @@
 - 重抓失敗項目：抓完後按「重抓失敗項目（N）」，只重新抓這次失敗的影片（沿用目前的 cookies 等設定）。
   私人影片、已下架／不存在的影片（Private video、Video unavailable 等）重抓也不會成功，不列入。
   重抓中途停止時，沒輪到的項目會保留，下次可繼續；關閉程式後清單不保留
-- 一直出現 The page needs to be reloaded：通常是 cookies 工作階段被瀏覽器輪替或請求太頻繁。
-  先關閉 Firefox 再重抓，或改用匯出的 cookies.txt
+- 一直出現 The page needs to be reloaded：最常見的原因是 yt-dlp 版本太舊
+  （YouTube 改版後，舊版帶 cookies 時會出現這個錯誤）。先按 yt-dlp 的「下載／更新」更新到最新版；
+  仍不行再關閉 Firefox 重抓，或改用匯出的 cookies.txt
 
 
 ======================================================================
