@@ -12,11 +12,64 @@ except ImportError:
     TkinterDnD = None
 from pathlib import Path
 
-VERSION = "20261205"
+VERSION = "20261206"
 APP_DIR = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
 CFG = APP_DIR / "chatplayer_gui.json"
 ZIP_URL = "https://github.com/ting1322/chat-player/releases/latest/download/chatplayer-windows-x86-64.zip"
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+# ---- 更新本程式 ----
+GUI_REPO = "kaminomono/chat-player-gui"
+GUI_API = os.environ.get("CPGUI_UPDATE_API") or f"https://api.github.com/repos/{GUI_REPO}/releases/latest"
+GUI_RELEASES = f"https://github.com/{GUI_REPO}/releases/latest"
+UPDATE_ARG = "--finish-update"   # 更新小幫手：等舊程式結束 → 換上新 exe → 啟動新版
+UPDATED_ARG = "--updated"        # 新版啟動時帶的參數：在紀錄顯示已更新
+HELPER_PREFIX = "cpgui_update_"  # 更新小幫手放在 %TEMP%（舊程式 exe 的複本），下次啟動時清掉
+
+
+def _msgbox(text, title="chat-player GUI 更新"):
+    try:
+        ctypes.windll.user32.MessageBoxW(None, text, title, 0x10)
+    except Exception:
+        pass
+
+
+def finish_update(target, new, pid):
+    """以 %TEMP% 內的舊版複本執行：等原本的程式結束、檔案解除占用後，把新 exe 換上並啟動"""
+    deadline = time.time() + 120
+    last = None
+    while time.time() < deadline:
+        try:
+            os.replace(new, target)
+            break
+        except OSError as e:  # 舊程式還沒完全結束（exe 被占用），稍後再試
+            last = e
+            time.sleep(0.5)
+    else:
+        _msgbox(f"更新失敗：無法取代\n{target}\n\n{last}\n\n新版已下載為\n{new}\n"
+                "可關閉所有 chat-player GUI 後，手動把它改名取代原檔。")
+        return
+    try:
+        subprocess.Popen([target, UPDATED_ARG], cwd=os.path.dirname(target), close_fds=True)
+    except OSError as e:
+        _msgbox(f"已更新，但無法自動啟動新版：{e}\n請手動開啟\n{target}", "chat-player GUI 更新")
+
+
+if len(sys.argv) >= 5 and sys.argv[1] == UPDATE_ARG:
+    finish_update(sys.argv[2], sys.argv[3], sys.argv[4])
+    sys.exit(0)
+
+
+def cleanup_update_helpers():
+    """刪掉 %TEMP% 留下的更新小幫手（正在執行的刪不掉，下次再清）"""
+    try:
+        me = os.path.normcase(os.path.abspath(sys.executable))
+        for p in Path(tempfile.gettempdir()).glob(HELPER_PREFIX + "*.exe"):
+            if os.path.normcase(str(p)) != me:
+                try: p.unlink()
+                except OSError: pass
+    except OSError:
+        pass
 LC = ".live_chat.json"
 ID_CH = "A-Za-z0-9_-"
 VIDEO_EXT = (".mp4", ".webm")
@@ -592,6 +645,125 @@ def show_version():
         finally:
             ui(lambda: b_ver.configure(state="normal"))
     threading.Thread(target=work, daemon=True).start()
+
+
+def ver_key(v):
+    """20261130v3 -> (20261130, 3)；20261130 視為 v1"""
+    m = re.match(r"(\d{8})(?:v(\d+))?", v or "")
+    return (int(m.group(1)), int(m.group(2) or 1)) if m else (0, 0)
+
+
+def fetch_json(url):
+    last = None
+    for name, ctx in make_ssl_contexts():
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "cp-gui", "Accept": "application/vnd.github+json"})
+            with urllib.request.urlopen(req, timeout=30, context=ctx) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except urllib.error.URLError as e:
+            last = e
+            if isinstance(getattr(e, "reason", None), ssl.SSLError):
+                continue
+            raise
+    raise last
+
+
+def gui_busy():
+    """有轉換／抓取／修復等工作在執行（set_busy 會停用這些按鈕），或主程式正在下載"""
+    return str(btn_fetch["state"]) == "disabled" or str(b_dl["state"]) == "disabled"
+
+
+def check_gui_update():
+    """檢查 GitHub 最新發布；版本比較用發布說明裡的「程式內版本 YYYYMMDD[vN]」"""
+    b_gui.configure(state="disabled")
+    q.put(f"檢查本程式更新（目前 {VERSION}）…")
+
+    def work():
+        try:
+            rel = fetch_json(GUI_API)
+            body = rel.get("body") or ""
+            m = re.search(r"程式內版本\s*([0-9]{8}(?:v\d+)?)", body)
+            latest = m.group(1) if m else ""
+            tag = rel.get("tag_name", "")
+            asset = next((a for a in rel.get("assets", []) if a.get("name", "").lower().endswith(".zip")), None)
+            if not latest:
+                q.put(f"最新發布 {tag} 沒有標示程式內版本，無法比較；可到發布頁確認：{GUI_RELEASES}")
+                return
+            if ver_key(latest) <= ver_key(VERSION):
+                q.put(f"已是最新版（{VERSION}；GitHub 最新 {tag} = {latest}）")
+                return
+            q.put(f"有新版：{tag}（程式內版本 {latest}）")
+            notes = re.sub(r"\n{3,}", "\n\n", body.replace("\r", "")).strip()
+            notes = notes if len(notes) <= 900 else notes[:900] + "…"
+            ui(lambda: ask_gui_update(tag, latest, asset, notes))
+        except Exception as e:
+            q.put(f"檢查更新失敗: {e}（可到發布頁手動下載：{GUI_RELEASES}）")
+        finally:
+            ui(lambda: b_gui.configure(state="normal"))
+    threading.Thread(target=work, daemon=True).start()
+
+
+def ask_gui_update(tag, latest, asset, notes):
+    head = f"目前版本：{VERSION}\n最新版本：{latest}（{tag}）\n\n{notes}\n\n"
+    if not getattr(sys, "frozen", False):
+        if messagebox.askyesno("有新版", head + "目前是直接執行 gui.py，無法自動更新。要開啟發布頁嗎？"):
+            webbrowser.open(GUI_RELEASES)
+        return
+    if not asset:
+        if messagebox.askyesno("有新版", head + "發布中找不到 zip，要開啟發布頁手動下載嗎？"):
+            webbrowser.open(GUI_RELEASES)
+        return
+    if gui_busy():
+        return messagebox.showinfo("有新版", head + "目前有工作正在執行，請完成後再按「檢查更新」。")
+    if messagebox.askyesno("有新版", head + "要下載並更新嗎？\n下載完成後本程式會關閉，換成新版後自動重新開啟。"):
+        download_gui_update(asset)
+
+
+def download_gui_update(asset):
+    target = Path(sys.executable)
+    new = target.with_name(target.stem + ".new")
+    url = asset["browser_download_url"]
+    b_gui.configure(state="disabled")
+    pq.put(("start", 0, "連線中…"))
+
+    def work():
+        ok = False
+        try:
+            q.put("下載中: " + url)
+            data = fetch_bytes(url)
+            pq.put(("text", "解壓縮中…"))
+            with zipfile.ZipFile(io.BytesIO(data)) as z:
+                exes = [n for n in z.namelist() if n.lower().endswith(".exe")]
+                if not exes:
+                    raise RuntimeError("zip 內找不到 exe：" + ", ".join(z.namelist()))
+                blob = z.read(exes[0])
+            if blob[:2] != b"MZ" or len(blob) < 1_000_000:
+                raise RuntimeError("下載的 exe 內容不正確")
+            new.write_bytes(blob)
+            helper = Path(tempfile.gettempdir()) / f"{HELPER_PREFIX}{os.getpid()}.exe"
+            shutil.copyfile(target, helper)  # 用目前版本當更新小幫手，不依賴新版的程式碼
+            ok = True
+            q.put("下載完成，關閉本程式並更新…")
+            ui(lambda: launch_update(helper, target, new))
+        except Exception as e:
+            q.put(f"更新失敗: {e}（可到發布頁手動下載：{GUI_RELEASES}）")
+            try: new.unlink()
+            except OSError: pass
+        finally:
+            pq.put(("end",))
+            if not ok:
+                ui(lambda: b_gui.configure(state="normal"))
+    threading.Thread(target=work, daemon=True).start()
+
+
+def launch_update(helper, target, new):
+    try:
+        subprocess.Popen([str(helper), UPDATE_ARG, str(target), str(new), str(os.getpid())],
+                         close_fds=True, creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
+    except OSError as e:
+        b_gui.configure(state="normal")
+        return messagebox.showerror("更新失敗", f"無法啟動更新程式：{e}\n新版已下載為 {new}")
+    on_close()
 
 
 # ====================================================================
@@ -2938,6 +3110,12 @@ _, (_, b_dnu, _) = add_row(top, "deno（JS 執行環境）", "deno",
          ("下載／更新", deno_update), ("版本", deno_version)])
 tool_lbl = tk.Label(top, fg="#777777", font=("", 8), anchor="w", justify="left")
 tool_lbl.grid(row=nxt(top), column=1, sticky="w")
+r = nxt(top)
+ttk.Label(top, text="本程式（GUI）").grid(row=r, column=0, sticky="w", padx=6, pady=(4, 0))
+ttk.Label(top, text=f"目前版本 {VERSION}").grid(row=r, column=1, sticky="w", pady=(4, 0))
+gf = ttk.Frame(top); gf.grid(row=r, column=2, padx=6, sticky="w")
+b_gui = ttk.Button(gf, text="檢查更新", command=check_gui_update); b_gui.pack(side="left", padx=(0, 4))
+ttk.Button(gf, text="發布頁", command=lambda: webbrowser.open(GUI_RELEASES)).pack(side="left", padx=(0, 4))
 
 pb_frame = ttk.Frame(top)
 pb_frame.grid(row=nxt(top), column=1, sticky="ew", pady=(2, 0))
@@ -3207,6 +3385,9 @@ if HAS_DND:
             entries[k].dnd_bind("<<Drop>>", on_drop_entry(k))
     log("可直接把檔案或資料夾拖進視窗：放到欄位上填入該欄位，放到其他地方依目前分頁自動判斷")
 refresh(); refresh_tabs(); poll()
+cleanup_update_helpers()
+if UPDATED_ARG in sys.argv[1:]:
+    log(f"已更新到 {VERSION}")
 root.protocol("WM_DELETE_WINDOW", on_close)
 if ARG_HTM:  # 雙擊 htm（檔案關聯）啟動：直接用伺服器開啟，視窗縮到工作列
     nb.select(tab_play)
